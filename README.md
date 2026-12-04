@@ -2,7 +2,9 @@
 
 <p align="center">
   <strong>Turn any JSON API endpoint into a lightweight, borderless desktop & taskbar widget.</strong>
+  <img width="297" height="42" alt="image" src="https://github.com/user-attachments/assets/84a4a73c-e43a-4047-8876-11b12cc0003e" />
 </p>
+
 
 <p align="center">
   <a href="#english">English</a> • <a href="#persian">فارسی (Persian)</a>
@@ -138,5 +140,3 @@ target/release/API2UI.exe
 </div>
 
 </div>
-
-<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/08694752-8f00-4976-9961-fc9204df14d3" />
