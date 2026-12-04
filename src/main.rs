@@ -6,13 +6,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use unicode_bidi::BidiInfo;
 
 const MAIN_WINDOW_TITLE: &str = "API2UI_Widget_Main";
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 // ============================================================================
 // Configuration & Data Models
@@ -228,12 +237,15 @@ impl AppConfig {
 
     fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
-                return cfg;
-            }
-        }
-        Self::default()
+        let mut cfg = if let Ok(raw) = fs::read_to_string(&path) {
+            serde_json::from_str::<Self>(&raw).unwrap_or_default()
+        } else {
+            Self::default()
+        };
+        let (x, y) = platform::clamp_to_virtual_screen(cfg.pos_x, cfg.pos_y);
+        cfg.pos_x = x;
+        cfg.pos_y = y;
+        cfg
     }
 
     fn save(&self) {
@@ -262,7 +274,6 @@ fn configure_unicode_fonts(ctx: &egui::Context, custom_font_path: &str) -> Optio
     let mut fonts = egui::FontDefinitions::default();
     let mut status_msg = None;
 
-    // Optional user-specified TTF/OTF font takes highest priority
     let trimmed_custom = custom_font_path.trim();
     if !trimmed_custom.is_empty() {
         match fs::read(trimmed_custom) {
@@ -289,7 +300,6 @@ fn configure_unicode_fonts(ctx: &egui::Context, custom_font_path: &str) -> Optio
         }
     }
 
-    // Load OS Unicode fonts as fallbacks so Persian/Arabic, Cyrillic, CJK, Hebrew, Symbols & Emoji render
     let candidates: &[(&str, &str)] = {
         #[cfg(target_os = "windows")]
         {
@@ -376,50 +386,49 @@ fn arabic_forms(c: char) -> Option<ArabicForms> {
             initial: None,
             medial: None,
         }),
-        '\u{0622}' => Some(r('\u{FE81}', '\u{FE82}')), // آ
-        '\u{0623}' => Some(r('\u{FE83}', '\u{FE84}')), // أ
-        '\u{0624}' => Some(r('\u{FE85}', '\u{FE86}')), // ؤ
-        '\u{0625}' => Some(r('\u{FE87}', '\u{FE88}')), // إ
-        '\u{0626}' => Some(f('\u{FE89}', '\u{FE8A}', '\u{FE8B}', '\u{FE8C}')), // ئ
-        '\u{0627}' => Some(r('\u{FE8D}', '\u{FE8E}')), // ا
-        '\u{0628}' => Some(f('\u{FE8F}', '\u{FE90}', '\u{FE91}', '\u{FE92}')), // ب
-        '\u{0629}' => Some(r('\u{FE93}', '\u{FE94}')), // ة
-        '\u{062A}' => Some(f('\u{FE95}', '\u{FE96}', '\u{FE97}', '\u{FE98}')), // ت
-        '\u{062B}' => Some(f('\u{FE99}', '\u{FE9A}', '\u{FE9B}', '\u{FE9C}')), // ث
-        '\u{062C}' => Some(f('\u{FE9D}', '\u{FE9E}', '\u{FE9F}', '\u{FEA0}')), // ج
-        '\u{062D}' => Some(f('\u{FEA1}', '\u{FEA2}', '\u{FEA3}', '\u{FEA4}')), // ح
-        '\u{062E}' => Some(f('\u{FEA5}', '\u{FEA6}', '\u{FEA7}', '\u{FEA8}')), // خ
-        '\u{062F}' => Some(r('\u{FEA9}', '\u{FEAA}')), // د
-        '\u{0630}' => Some(r('\u{FEAB}', '\u{FEAC}')), // ذ
-        '\u{0631}' => Some(r('\u{FEAD}', '\u{FEAE}')), // ر
-        '\u{0632}' => Some(r('\u{FEAF}', '\u{FEB0}')), // ز
-        '\u{0633}' => Some(f('\u{FEB1}', '\u{FEB2}', '\u{FEB3}', '\u{FEB4}')), // س
-        '\u{0634}' => Some(f('\u{FEB5}', '\u{FEB6}', '\u{FEB7}', '\u{FEB8}')), // ش
-        '\u{0635}' => Some(f('\u{FEB9}', '\u{FEBA}', '\u{FEBB}', '\u{FEBC}')), // ص
-        '\u{0636}' => Some(f('\u{FEBD}', '\u{FEBE}', '\u{FEBF}', '\u{FEC0}')), // ض
-        '\u{0637}' => Some(f('\u{FEC1}', '\u{FEC2}', '\u{FEC3}', '\u{FEC4}')), // ط
-        '\u{0638}' => Some(f('\u{FEC5}', '\u{FEC6}', '\u{FEC7}', '\u{FEC8}')), // ظ
-        '\u{0639}' => Some(f('\u{FEC9}', '\u{FECA}', '\u{FECB}', '\u{FECC}')), // ع
-        '\u{063A}' => Some(f('\u{FECD}', '\u{FECE}', '\u{FECF}', '\u{FED0}')), // غ
-        '\u{0640}' => Some(f('\u{0640}', '\u{0640}', '\u{0640}', '\u{0640}')), // ـ
-        '\u{0641}' => Some(f('\u{FED1}', '\u{FED2}', '\u{FED3}', '\u{FED4}')), // ف
-        '\u{0642}' => Some(f('\u{FED5}', '\u{FED6}', '\u{FED7}', '\u{FED8}')), // ق
-        '\u{0643}' => Some(f('\u{FED9}', '\u{FEDA}', '\u{FEDB}', '\u{FEDC}')), // ك
-        '\u{0644}' => Some(f('\u{FEDD}', '\u{FEDE}', '\u{FEDF}', '\u{FEE0}')), // ل
-        '\u{0645}' => Some(f('\u{FEE1}', '\u{FEE2}', '\u{FEE3}', '\u{FEE4}')), // م
-        '\u{0646}' => Some(f('\u{FEE5}', '\u{FEE6}', '\u{FEE7}', '\u{FEE8}')), // ن
-        '\u{0647}' => Some(f('\u{FEE9}', '\u{FEEA}', '\u{FEEB}', '\u{FEEC}')), // ه
-        '\u{0648}' => Some(r('\u{FEED}', '\u{FEEE}')), // و
-        '\u{0649}' => Some(r('\u{FEEF}', '\u{FEF0}')), // ى
-        '\u{064A}' => Some(f('\u{FEF1}', '\u{FEF2}', '\u{FEF3}', '\u{FEF4}')), // ي
-        // Persian / extended Arabic letters
-        '\u{067E}' => Some(f('\u{FB56}', '\u{FB57}', '\u{FB58}', '\u{FB59}')), // پ
-        '\u{0686}' => Some(f('\u{FB7A}', '\u{FB7B}', '\u{FB7C}', '\u{FB7D}')), // چ
-        '\u{0698}' => Some(r('\u{FB8A}', '\u{FB8B}')), // ژ
-        '\u{06A9}' => Some(f('\u{FB8E}', '\u{FB8F}', '\u{FB90}', '\u{FB91}')), // ک
-        '\u{06AF}' => Some(f('\u{FB92}', '\u{FB93}', '\u{FB94}', '\u{FB95}')), // گ
-        '\u{06CC}' => Some(f('\u{FBFC}', '\u{FBFD}', '\u{FBFE}', '\u{FBFF}')), // ی
-        '\u{06C0}' => Some(r('\u{FBA4}', '\u{FBA5}')), // ۀ
+        '\u{0622}' => Some(r('\u{FE81}', '\u{FE82}')),
+        '\u{0623}' => Some(r('\u{FE83}', '\u{FE84}')),
+        '\u{0624}' => Some(r('\u{FE85}', '\u{FE86}')),
+        '\u{0625}' => Some(r('\u{FE87}', '\u{FE88}')),
+        '\u{0626}' => Some(f('\u{FE89}', '\u{FE8A}', '\u{FE8B}', '\u{FE8C}')),
+        '\u{0627}' => Some(r('\u{FE8D}', '\u{FE8E}')),
+        '\u{0628}' => Some(f('\u{FE8F}', '\u{FE90}', '\u{FE91}', '\u{FE92}')),
+        '\u{0629}' => Some(r('\u{FE93}', '\u{FE94}')),
+        '\u{062A}' => Some(f('\u{FE95}', '\u{FE96}', '\u{FE97}', '\u{FE98}')),
+        '\u{062B}' => Some(f('\u{FE99}', '\u{FE9A}', '\u{FE9B}', '\u{FE9C}')),
+        '\u{062C}' => Some(f('\u{FE9D}', '\u{FE9E}', '\u{FE9F}', '\u{FEA0}')),
+        '\u{062D}' => Some(f('\u{FEA1}', '\u{FEA2}', '\u{FEA3}', '\u{FEA4}')),
+        '\u{062E}' => Some(f('\u{FEA5}', '\u{FEA6}', '\u{FEA7}', '\u{FEA8}')),
+        '\u{062F}' => Some(r('\u{FEA9}', '\u{FEAA}')),
+        '\u{0630}' => Some(r('\u{FEAB}', '\u{FEAC}')),
+        '\u{0631}' => Some(r('\u{FEAD}', '\u{FEAE}')),
+        '\u{0632}' => Some(r('\u{FEAF}', '\u{FEB0}')),
+        '\u{0633}' => Some(f('\u{FEB1}', '\u{FEB2}', '\u{FEB3}', '\u{FEB4}')),
+        '\u{0634}' => Some(f('\u{FEB5}', '\u{FEB6}', '\u{FEB7}', '\u{FEB8}')),
+        '\u{0635}' => Some(f('\u{FEB9}', '\u{FEBA}', '\u{FEBB}', '\u{FEBC}')),
+        '\u{0636}' => Some(f('\u{FEBD}', '\u{FEBE}', '\u{FEBF}', '\u{FEC0}')),
+        '\u{0637}' => Some(f('\u{FEC1}', '\u{FEC2}', '\u{FEC3}', '\u{FEC4}')),
+        '\u{0638}' => Some(f('\u{FEC5}', '\u{FEC6}', '\u{FEC7}', '\u{FEC8}')),
+        '\u{0639}' => Some(f('\u{FEC9}', '\u{FECA}', '\u{FECB}', '\u{FECC}')),
+        '\u{063A}' => Some(f('\u{FECD}', '\u{FECE}', '\u{FECF}', '\u{FED0}')),
+        '\u{0640}' => Some(f('\u{0640}', '\u{0640}', '\u{0640}', '\u{0640}')),
+        '\u{0641}' => Some(f('\u{FED1}', '\u{FED2}', '\u{FED3}', '\u{FED4}')),
+        '\u{0642}' => Some(f('\u{FED5}', '\u{FED6}', '\u{FED7}', '\u{FED8}')),
+        '\u{0643}' => Some(f('\u{FED9}', '\u{FEDA}', '\u{FEDB}', '\u{FEDC}')),
+        '\u{0644}' => Some(f('\u{FEDD}', '\u{FEDE}', '\u{FEDF}', '\u{FEE0}')),
+        '\u{0645}' => Some(f('\u{FEE1}', '\u{FEE2}', '\u{FEE3}', '\u{FEE4}')),
+        '\u{0646}' => Some(f('\u{FEE5}', '\u{FEE6}', '\u{FEE7}', '\u{FEE8}')),
+        '\u{0647}' => Some(f('\u{FEE9}', '\u{FEEA}', '\u{FEEB}', '\u{FEEC}')),
+        '\u{0648}' => Some(r('\u{FEED}', '\u{FEEE}')),
+        '\u{0649}' => Some(r('\u{FEEF}', '\u{FEF0}')),
+        '\u{064A}' => Some(f('\u{FEF1}', '\u{FEF2}', '\u{FEF3}', '\u{FEF4}')),
+        '\u{067E}' => Some(f('\u{FB56}', '\u{FB57}', '\u{FB58}', '\u{FB59}')),
+        '\u{0686}' => Some(f('\u{FB7A}', '\u{FB7B}', '\u{FB7C}', '\u{FB7D}')),
+        '\u{0698}' => Some(r('\u{FB8A}', '\u{FB8B}')),
+        '\u{06A9}' => Some(f('\u{FB8E}', '\u{FB8F}', '\u{FB90}', '\u{FB91}')),
+        '\u{06AF}' => Some(f('\u{FB92}', '\u{FB93}', '\u{FB94}', '\u{FB95}')),
+        '\u{06CC}' => Some(f('\u{FBFC}', '\u{FBFD}', '\u{FBFE}', '\u{FBFF}')),
+        '\u{06C0}' => Some(r('\u{FBA4}', '\u{FBA5}')),
         _ => None,
     }
 }
@@ -457,7 +466,6 @@ fn shape_arabic_persian(input: &str) -> String {
 
     while i < chars.len() {
         let c = chars[i];
-        // Strip ZWNJ after using it to break letter joining so fonts never show a tofu box
         if c == '\u{200C}' {
             i += 1;
             continue;
@@ -469,7 +477,6 @@ fn shape_arabic_persian(input: &str) -> String {
             continue;
         };
 
-        // Find previous non-diacritic char
         let prev_char = {
             let mut j = i;
             let mut found = None;
@@ -483,7 +490,6 @@ fn shape_arabic_persian(input: &str) -> String {
             found
         };
 
-        // Find next non-diacritic char (and its index)
         let next_info = {
             let mut j = i + 1;
             let mut found = None;
@@ -499,7 +505,6 @@ fn shape_arabic_persian(input: &str) -> String {
 
         let prev_joins = prev_char.is_some_and(connects_left) && connects_right(c);
 
-        // Handle Lam-Alef ligatures
         if c == '\u{0644}' {
             if let Some((next_idx, next_c)) = next_info {
                 if let Some(lig) = lam_alef_ligature(next_c, prev_joins) {
@@ -526,7 +531,6 @@ fn shape_arabic_persian(input: &str) -> String {
     out
 }
 
-/// Shapes Arabic/Persian text and applies Unicode BiDi visual reordering for egui display.
 fn prepare_display_text(input: &str) -> String {
     if input.is_ascii() {
         return input.to_string();
@@ -564,7 +568,6 @@ fn execute_api_request(
         HttpMethod::Post => client.post(url),
     };
 
-    // Authentication
     match spec.auth_type {
         AuthType::None => {}
         AuthType::Bearer => {
@@ -594,7 +597,6 @@ fn execute_api_request(
         }
     }
 
-    // Extra custom headers ("Key: Value" per line)
     let mut has_custom_content_type = false;
     for raw_line in spec.extra_headers.lines() {
         let line = raw_line.trim();
@@ -616,7 +618,6 @@ fn execute_api_request(
         req = req.header(hname, hval);
     }
 
-    // POST body
     if spec.method == HttpMethod::Post {
         if !has_custom_content_type {
             req = req.header(CONTENT_TYPE, spec.body_type.header_value());
@@ -731,12 +732,21 @@ fn default_label_for_path(path: &str) -> String {
 }
 
 // ============================================================================
-// Tray Icon Builder (Procedural 32x32 RGBA icon — no external image files)
+// Tray Icon & Dedicated Background Listener
 // ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayCmd {
+    OpenSettings,
+    ShowWidget,
+    RefreshNow,
+    Exit,
+}
 
 struct TrayHandles {
     _tray: TrayIcon,
     settings_id: MenuId,
+    show_id: MenuId,
     refresh_id: MenuId,
     exit_id: MenuId,
 }
@@ -775,15 +785,17 @@ fn generate_tray_icon() -> Icon {
 fn init_tray() -> Option<TrayHandles> {
     let menu = Menu::new();
     let settings_item = MenuItem::new("Settings...", true, None);
+    let show_item = MenuItem::new("Show / Bring to Front", true, None);
     let refresh_item = MenuItem::new("Refresh Now", true, None);
     let sep = PredefinedMenuItem::separator();
     let exit_item = MenuItem::new("Exit", true, None);
 
     let settings_id = settings_item.id().clone();
+    let show_id = show_item.id().clone();
     let refresh_id = refresh_item.id().clone();
     let exit_id = exit_item.id().clone();
 
-    menu.append_items(&[&settings_item, &refresh_item, &sep, &exit_item])
+    menu.append_items(&[&settings_item, &show_item, &refresh_item, &sep, &exit_item])
         .ok()?;
 
     let tray = TrayIconBuilder::new()
@@ -796,9 +808,106 @@ fn init_tray() -> Option<TrayHandles> {
     Some(TrayHandles {
         _tray: tray,
         settings_id,
+        show_id,
         refresh_id,
         exit_id,
     })
+}
+
+fn spawn_tray_and_watchdog_threads(
+    tray: &TrayHandles,
+    root_ctx: egui::Context,
+    shared_hwnd: Arc<AtomicIsize>,
+    tray_queue: Arc<Mutex<Vec<TrayCmd>>>,
+    exiting: Arc<AtomicBool>,
+    last_update_ms: Arc<AtomicU64>,
+) {
+    // 1. Blocking listener for Tray Menu clicks (works even if eframe paused rendering)
+    {
+        let settings_id = tray.settings_id.clone();
+        let show_id = tray.show_id.clone();
+        let refresh_id = tray.refresh_id.clone();
+        let exit_id = tray.exit_id.clone();
+        let ctx = root_ctx.clone();
+        let hwnd_ref = Arc::clone(&shared_hwnd);
+        let queue = Arc::clone(&tray_queue);
+        let exit_flag = Arc::clone(&exiting);
+
+        std::thread::spawn(move || {
+            while let Ok(event) = MenuEvent::receiver().recv() {
+                let cmd = if event.id == settings_id {
+                    Some(TrayCmd::OpenSettings)
+                } else if event.id == show_id {
+                    Some(TrayCmd::ShowWidget)
+                } else if event.id == refresh_id {
+                    Some(TrayCmd::RefreshNow)
+                } else if event.id == exit_id {
+                    Some(TrayCmd::Exit)
+                } else {
+                    None
+                };
+
+                if let Some(cmd) = cmd {
+                    let is_exit = cmd == TrayCmd::Exit;
+                    if let Ok(mut q) = queue.lock() {
+                        q.push(cmd);
+                    }
+                    if is_exit {
+                        exit_flag.store(true, Ordering::SeqCst);
+                    }
+                    platform::wake_window(hwnd_ref.load(Ordering::Relaxed), is_exit);
+                    ctx.request_repaint();
+
+                    if is_exit {
+                        // Failsafe: if eframe/winit is completely wedged, never leave a zombie process
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_millis(1200));
+                            std::process::exit(0);
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    // 2. Blocking listener for Tray Icon double-clicks
+    {
+        let ctx = root_ctx.clone();
+        let hwnd_ref = Arc::clone(&shared_hwnd);
+        let queue = Arc::clone(&tray_queue);
+
+        std::thread::spawn(move || {
+            while let Ok(event) = TrayIconEvent::receiver().recv() {
+                if matches!(event, TrayIconEvent::DoubleClick { .. }) {
+                    if let Ok(mut q) = queue.lock() {
+                        q.push(TrayCmd::OpenSettings);
+                    }
+                    platform::wake_window(hwnd_ref.load(Ordering::Relaxed), false);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
+    // 3. Lightweight stall-recovery heartbeat (only wakes if update() stalled > 1.5s)
+    {
+        let ctx = root_ctx;
+        let hwnd_ref = shared_hwnd;
+        let exit_flag = exiting;
+
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(750));
+            if exit_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let last = last_update_ms.load(Ordering::Relaxed);
+            if last > 0 && now_epoch_ms().saturating_sub(last) > 1500 {
+                platform::wake_window(hwnd_ref.load(Ordering::Relaxed), false);
+                ctx.request_repaint();
+            }
+        });
+    }
 }
 
 // ============================================================================
@@ -819,24 +928,73 @@ mod platform {
     use super::{ContextAction, TaskbarAnchor, TaskbarDockMode, MAIN_WINDOW_TITLE};
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::Arc;
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, FindWindowExW, FindWindowW, GetClassNameW,
-        GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
-        IsWindowVisible, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
-        TrackPopupMenu, GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOPMOST, MF_CHECKED,
-        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SW_HIDE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        WS_EX_TOOLWINDOW,
+        GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW,
+        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+        PostMessageW, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindowAsync,
+        TrackPopupMenu, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST,
+        HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNOACTIVATE,
+        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_NULL, WS_CAPTION,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
     use winreg::enums::*;
     use winreg::RegKey;
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn is_on_virtual_screen(x: f32, y: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f32;
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f32;
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640) as f32;
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480) as f32;
+            x >= vx - 120.0 && x <= vx + vw - 32.0 && y >= vy - 40.0 && y <= vy + vh - 20.0
+        }
+    }
+
+    pub fn clamp_to_virtual_screen(x: f32, y: f32) -> (f32, f32) {
+        if is_on_virtual_screen(x, y) {
+            (x, y)
+        } else {
+            (120.0, 120.0)
+        }
+    }
+
+    pub fn wake_window(hwnd_raw: isize, closing: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindowAsync(hwnd, SW_RESTORE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            }
+            if closing {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else {
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
+        }
     }
 
     fn window_class_name(hwnd: HWND) -> String {
@@ -865,15 +1023,22 @@ mod platform {
     fn is_fullscreen_covering_monitor(
         our_hwnd: HWND,
         taskbar_hwnd: HWND,
-        tb_monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR,
+        tb_monitor: HMONITOR,
         mon_rect: &RECT,
     ) -> bool {
         let fg = unsafe { GetForegroundWindow() };
         if fg.is_null() || fg == our_hwnd || fg == taskbar_hwnd {
             return false;
         }
-        if unsafe { IsWindowVisible(fg) } == 0 {
+        if unsafe { IsWindowVisible(fg) } == 0 || unsafe { IsIconic(fg) } != 0 {
             return false;
+        }
+        // Standard maximized windows with a title bar leave the taskbar visible
+        if unsafe { IsZoomed(fg) } != 0 {
+            let style = unsafe { GetWindowLongW(fg, GWL_STYLE) } as u32;
+            if (style & WS_CAPTION) == WS_CAPTION {
+                return false;
+            }
         }
         let fg_mon = unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) };
         if fg_mon != tb_monitor {
@@ -888,7 +1053,13 @@ mod platform {
                 | "Shell_SecondaryTrayWnd"
                 | "NotifyIconOverflowWindow"
                 | "TopLevelWindowForOverflowXamlIsland"
+                | "XamlExplorerHostIslandWindow"
+                | "ControlCenterWindow"
                 | "Windows.UI.Core.CoreWindow"
+                | "MultitaskingViewFrame"
+                | "TaskSwitcherWnd"
+                | "ForegroundStaging"
+                | "Shell_InputSwitchTopLevelWindow"
         ) {
             return false;
         }
@@ -909,39 +1080,88 @@ mod platform {
 
     pub struct PlatformState {
         hwnd: HWND,
+        shared_hwnd: Arc<AtomicIsize>,
         orig_ex_style: Option<i32>,
         was_docked: bool,
-        hidden_for_fullscreen: bool,
+        suppressed: bool,
         last_dock_rect: Option<(i32, i32, i32, i32)>,
     }
 
-    impl Default for PlatformState {
-        fn default() -> Self {
+    impl PlatformState {
+        pub fn new(shared_hwnd: Arc<AtomicIsize>) -> Self {
             Self {
                 hwnd: null_mut(),
+                shared_hwnd,
                 orig_ex_style: None,
                 was_docked: false,
-                hidden_for_fullscreen: false,
+                suppressed: false,
                 last_dock_rect: None,
             }
         }
-    }
 
-    impl PlatformState {
         fn ensure_hwnd(&mut self) -> Option<HWND> {
             if !self.hwnd.is_null() {
-                return Some(self.hwnd);
+                if unsafe { IsWindow(self.hwnd) } != 0 {
+                    return Some(self.hwnd);
+                }
+                self.hwnd = null_mut();
+                self.shared_hwnd.store(0, Ordering::Relaxed);
             }
             let title = to_wide(MAIN_WINDOW_TITLE);
             let h = unsafe { FindWindowW(null(), title.as_ptr()) };
             if !h.is_null() {
-                self.hwnd = h;
+                let mut pid = 0u32;
                 unsafe {
-                    self.orig_ex_style = Some(GetWindowLongW(h, GWL_EXSTYLE));
+                    GetWindowThreadProcessId(h, &mut pid);
                 }
-                return Some(h);
+                if pid == unsafe { GetCurrentProcessId() } {
+                    self.hwnd = h;
+                    self.shared_hwnd.store(h as isize, Ordering::Relaxed);
+                    unsafe {
+                        self.orig_ex_style = Some(GetWindowLongW(h, GWL_EXSTYLE));
+                    }
+                    return Some(h);
+                }
             }
             None
+        }
+
+        pub fn is_minimized(&mut self) -> bool {
+            self.ensure_hwnd()
+                .is_some_and(|h| unsafe { IsIconic(h) != 0 })
+        }
+
+        pub fn bring_to_front(&mut self, pos_x: i32, pos_y: i32, always_on_top: bool) {
+            let Some(hwnd) = self.ensure_hwnd() else {
+                return;
+            };
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindowAsync(hwnd, SW_RESTORE);
+                } else {
+                    ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                }
+                if self.suppressed {
+                    let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, (cur_ex & !WS_EX_TRANSPARENT) as i32);
+                    self.suppressed = false;
+                }
+                let z = if always_on_top {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                SetWindowPos(
+                    hwnd,
+                    z,
+                    pos_x,
+                    pos_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                );
+            }
+            self.last_dock_rect = None;
         }
 
         pub fn show_context_menu(
@@ -1006,7 +1226,8 @@ mod platform {
             }
         }
 
-        /// Synchronizes Windows 10/11 taskbar docking (topmost tool window anchored to Shell_TrayWnd).
+        /// Synchronizes Windows 10/11 taskbar docking WITHOUT calling SW_HIDE (so eframe never freezes).
+        /// Returns `true` when the widget should render transparent (fullscreen app or hidden taskbar).
         #[allow(clippy::too_many_arguments)]
         pub fn sync_taskbar(
             &mut self,
@@ -1019,28 +1240,29 @@ mod platform {
             phys_h: i32,
             always_on_top: bool,
             floating_pos: (i32, i32),
-        ) {
+        ) -> bool {
             let Some(hwnd) = self.ensure_hwnd() else {
-                return;
+                return false;
             };
 
             if mode == TaskbarDockMode::Off {
-                if self.hidden_for_fullscreen {
-                    unsafe {
-                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    }
-                    self.hidden_for_fullscreen = false;
-                }
-                if self.was_docked {
+                if self.suppressed || self.was_docked {
                     self.restore_floating(floating_pos, phys_w, phys_h, always_on_top);
                 }
-                return;
+                return false;
+            }
+
+            // If Win+D minimized the docked widget, gently un-minimize it
+            if unsafe { IsIconic(hwnd) } != 0 {
+                unsafe {
+                    ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                }
             }
 
             let class_tray = to_wide("Shell_TrayWnd");
             let taskbar_hwnd = unsafe { FindWindowW(class_tray.as_ptr(), null()) };
             if taskbar_hwnd.is_null() {
-                return;
+                return false;
             }
 
             let mut tb_rect = RECT {
@@ -1050,7 +1272,7 @@ mod platform {
                 bottom: 0,
             };
             if unsafe { GetWindowRect(taskbar_hwnd, &mut tb_rect) } == 0 {
-                return;
+                return false;
             }
 
             let tb_mon = unsafe { MonitorFromWindow(taskbar_hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -1088,20 +1310,40 @@ mod platform {
                 && is_fullscreen_covering_monitor(hwnd, taskbar_hwnd, tb_mon, &mi.rcMonitor);
 
             if !tb_visible || tb_autohidden || fullscreen_active {
-                if !self.hidden_for_fullscreen {
+                if !self.suppressed {
                     unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
+                        let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                        SetWindowLongW(
+                            hwnd,
+                            GWL_EXSTYLE,
+                            (cur_ex | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT) as i32,
+                        );
+                        SetWindowPos(
+                            hwnd,
+                            HWND_BOTTOM,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
                     }
-                    self.hidden_for_fullscreen = true;
+                    self.suppressed = true;
+                    self.last_dock_rect = None;
                 }
-                return;
+                return true;
             }
 
-            let just_unhid = if self.hidden_for_fullscreen {
+            let just_unsuppressed = if self.suppressed {
                 unsafe {
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                    SetWindowLongW(
+                        hwnd,
+                        GWL_EXSTYLE,
+                        ((cur_ex & !WS_EX_TRANSPARENT) | WS_EX_TOOLWINDOW) as i32,
+                    );
                 }
-                self.hidden_for_fullscreen = false;
+                self.suppressed = false;
                 true
             } else {
                 false
@@ -1110,7 +1352,6 @@ mod platform {
             let tb_w = (tb_rect.right - tb_rect.left).max(1);
             let tb_h = (tb_rect.bottom - tb_rect.top).max(1);
 
-            // Locate TrayNotifyWnd (clock/system tray) cleanly on both Windows 10 and Windows 11
             let class_notify = to_wide("TrayNotifyWnd");
             let notify_hwnd =
                 unsafe { FindWindowExW(taskbar_hwnd, null_mut(), class_notify.as_ptr(), null()) };
@@ -1146,12 +1387,16 @@ mod platform {
 
             unsafe {
                 let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                if (cur_ex & WS_EX_TOOLWINDOW) == 0 {
-                    SetWindowLongW(hwnd, GWL_EXSTYLE, (cur_ex | WS_EX_TOOLWINDOW) as i32);
+                if (cur_ex & WS_EX_TOOLWINDOW) == 0 || (cur_ex & WS_EX_TRANSPARENT) != 0 {
+                    SetWindowLongW(
+                        hwnd,
+                        GWL_EXSTYLE,
+                        ((cur_ex & !WS_EX_TRANSPARENT) | WS_EX_TOOLWINDOW) as i32,
+                    );
                 }
 
                 let needs_reposition = !self.was_docked
-                    || just_unhid
+                    || just_unsuppressed
                     || self.last_dock_rect != Some(target_rect)
                     || is_taskbar_above(hwnd, taskbar_hwnd);
 
@@ -1163,20 +1408,26 @@ mod platform {
                         screen_y,
                         phys_w,
                         clamped_h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
                     );
                     self.last_dock_rect = Some(target_rect);
                 }
             }
             self.was_docked = true;
+            false
         }
 
         pub fn detach_if_needed(&mut self) {
-            if self.hidden_for_fullscreen && !self.hwnd.is_null() {
+            if self.suppressed && !self.hwnd.is_null() {
                 unsafe {
-                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    let cur_ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+                    SetWindowLongW(
+                        self.hwnd,
+                        GWL_EXSTYLE,
+                        (cur_ex & !WS_EX_TRANSPARENT) as i32,
+                    );
                 }
-                self.hidden_for_fullscreen = false;
+                self.suppressed = false;
             }
         }
 
@@ -1193,6 +1444,13 @@ mod platform {
             unsafe {
                 if let Some(ex) = self.orig_ex_style {
                     SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex);
+                } else {
+                    let cur_ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+                    SetWindowLongW(
+                        self.hwnd,
+                        GWL_EXSTYLE,
+                        (cur_ex & !WS_EX_TRANSPARENT) as i32,
+                    );
                 }
                 let z = if always_on_top {
                     HWND_TOPMOST
@@ -1210,6 +1468,7 @@ mod platform {
                 );
             }
             self.was_docked = false;
+            self.suppressed = false;
             self.last_dock_rect = None;
         }
     }
@@ -1240,11 +1499,33 @@ mod platform {
 #[cfg(not(target_os = "windows"))]
 mod platform {
     use super::{ContextAction, TaskbarAnchor, TaskbarDockMode};
+    use std::sync::atomic::AtomicIsize;
+    use std::sync::Arc;
 
-    #[derive(Default)]
+    pub fn is_on_virtual_screen(x: f32, y: f32) -> bool {
+        x.is_finite() && y.is_finite() && x > -5000.0 && y > -5000.0
+    }
+
+    pub fn clamp_to_virtual_screen(x: f32, y: f32) -> (f32, f32) {
+        if is_on_virtual_screen(x, y) {
+            (x, y)
+        } else {
+            (120.0, 120.0)
+        }
+    }
+
+    pub fn wake_window(_hwnd_raw: isize, _closing: bool) {}
+
     pub struct PlatformState;
 
     impl PlatformState {
+        pub fn new(_shared_hwnd: Arc<AtomicIsize>) -> Self {
+            Self
+        }
+        pub fn is_minimized(&mut self) -> bool {
+            false
+        }
+        pub fn bring_to_front(&mut self, _pos_x: i32, _pos_y: i32, _always_on_top: bool) {}
         pub fn show_context_menu(&mut self, _aot: bool, _docked: bool) -> Option<ContextAction> {
             None
         }
@@ -1260,7 +1541,8 @@ mod platform {
             _phys_h: i32,
             _always_on_top: bool,
             _floating_pos: (i32, i32),
-        ) {
+        ) -> bool {
+            false
         }
         pub fn detach_if_needed(&mut self) {}
     }
@@ -1312,6 +1594,9 @@ struct Api2UiApp {
 
     field_runtime: HashMap<u64, FieldRuntime>,
     tray: Option<TrayHandles>,
+    tray_queue: Arc<Mutex<Vec<TrayCmd>>>,
+    exiting: Arc<AtomicBool>,
+    last_update_ms: Arc<AtomicU64>,
     platform: platform::PlatformState,
 
     // Settings UI state
@@ -1332,6 +1617,7 @@ struct Api2UiApp {
     last_saved_pos: (f32, f32),
     last_pos_save_time: Instant,
     last_taskbar_sync: Instant,
+    suppressed_for_fullscreen: bool,
     prev_always_on_top: bool,
     pending_refresh_all: bool,
     pending_exit: bool,
@@ -1352,11 +1638,27 @@ impl Api2UiApp {
         let (tx, rx) = mpsc::channel();
         let http_client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(15))
-            .user_agent("API2UI/0.2")
+            .user_agent("API2UI/0.3")
             .build()
             .expect("HTTP client build");
 
+        let shared_hwnd = Arc::new(AtomicIsize::new(0));
+        let tray_queue = Arc::new(Mutex::new(Vec::new()));
+        let exiting = Arc::new(AtomicBool::new(false));
+        let last_update_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
+
         let tray = init_tray();
+        if let Some(t) = &tray {
+            spawn_tray_and_watchdog_threads(
+                t,
+                cc.egui_ctx.clone(),
+                Arc::clone(&shared_hwnd),
+                Arc::clone(&tray_queue),
+                Arc::clone(&exiting),
+                Arc::clone(&last_update_ms),
+            );
+        }
+
         let prev_always_on_top = config.always_on_top;
         let last_saved_pos = (config.pos_x, config.pos_y);
 
@@ -1367,7 +1669,10 @@ impl Api2UiApp {
             rx,
             field_runtime: HashMap::new(),
             tray,
-            platform: platform::PlatformState::default(),
+            tray_queue,
+            exiting,
+            last_update_ms,
+            platform: platform::PlatformState::new(shared_hwnd),
             show_settings: false,
             settings_tab: SettingsTab::ApiFields,
             draft_req: ApiRequestSpec::default(),
@@ -1383,6 +1688,7 @@ impl Api2UiApp {
             last_saved_pos,
             last_pos_save_time: Instant::now(),
             last_taskbar_sync: Instant::now() - Duration::from_secs(10),
+            suppressed_for_fullscreen: false,
             prev_always_on_top,
             pending_refresh_all: true,
             pending_exit: false,
@@ -1509,27 +1815,46 @@ impl Api2UiApp {
         }
     }
 
-    fn handle_tray_events(&mut self) {
-        if let Some(tray) = &self.tray {
-            let settings_id = tray.settings_id.clone();
-            let refresh_id = tray.refresh_id.clone();
-            let exit_id = tray.exit_id.clone();
+    fn handle_tray_commands(&mut self, ctx: &egui::Context) {
+        let cmds: Vec<TrayCmd> = if let Ok(mut q) = self.tray_queue.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        };
 
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
-                if event.id == settings_id {
+        for cmd in cmds {
+            match cmd {
+                TrayCmd::OpenSettings => {
                     self.show_settings = true;
-                } else if event.id == refresh_id {
+                }
+                TrayCmd::ShowWidget => {
+                    let (cx, cy) = platform::clamp_to_virtual_screen(self.config.pos_x, self.config.pos_y);
+                    self.config.pos_x = cx;
+                    self.config.pos_y = cy;
+                    self.suppressed_for_fullscreen = false;
+                    if self.config.taskbar_mode == TaskbarDockMode::Off {
+                        let ppp = ctx.pixels_per_point();
+                        self.platform.bring_to_front(
+                            (cx * ppp) as i32,
+                            (cy * ppp) as i32,
+                            self.config.always_on_top,
+                        );
+                        self.pending_reset_pos = true;
+                    } else {
+                        self.last_taskbar_sync = Instant::now() - Duration::from_secs(10);
+                    }
+                }
+                TrayCmd::RefreshNow => {
                     self.pending_refresh_all = true;
-                } else if event.id == exit_id {
+                }
+                TrayCmd::Exit => {
                     self.pending_exit = true;
                 }
             }
         }
 
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if matches!(event, TrayIconEvent::DoubleClick { .. }) {
-                self.show_settings = true;
-            }
+        if self.exiting.load(Ordering::Relaxed) {
+            self.pending_exit = true;
         }
     }
 
@@ -1679,7 +2004,6 @@ impl Api2UiApp {
                     ui.heading("1. Fetch Fields from an API (GET / POST)");
                     ui.add_space(4.0);
 
-                    // Method + URL + Fetch button
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("http_method_combo")
                             .width(64.0)
@@ -1708,7 +2032,6 @@ impl Api2UiApp {
 
                     ui.add_space(6.0);
 
-                    // Authentication settings
                     ui.horizontal(|ui| {
                         ui.label("Auth:");
                         egui::ComboBox::from_id_salt("auth_type_combo")
@@ -1803,7 +2126,6 @@ impl Api2UiApp {
                         }
                     }
 
-                    // POST Body editor
                     if self.draft_req.method == HttpMethod::Post {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -1833,7 +2155,6 @@ impl Api2UiApp {
                         );
                     }
 
-                    // Optional custom headers
                     ui.add_space(4.0);
                     egui::CollapsingHeader::new("Custom Headers (optional)")
                         .default_open(!self.draft_req.extra_headers.trim().is_empty())
@@ -2367,11 +2688,22 @@ impl eframe::App for Api2UiApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Keep polling responsive for tray icon events, taskbar Z-order, and scheduled API intervals
+        self.last_update_ms.store(now_epoch_ms(), Ordering::Relaxed);
         ctx.request_repaint_after(Duration::from_millis(200));
 
-        self.handle_tray_events();
+        self.handle_tray_commands(ctx);
         self.drain_worker_messages();
+
+        // Handle exit immediately before doing any further UI/window work
+        if self.pending_exit {
+            self.exiting.store(true, Ordering::SeqCst);
+            self.show_settings = false;
+            self.config.save();
+            self.platform.detach_if_needed();
+            self.tray = None; // Immediately removes the tray icon
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
 
         let force_refresh = std::mem::take(&mut self.pending_refresh_all);
         self.poll_due_fields(ctx, force_refresh);
@@ -2397,12 +2729,13 @@ impl eframe::App for Api2UiApp {
             )));
         }
 
-        // Remember window position when floating
-        if self.config.taskbar_mode == TaskbarDockMode::Off {
+        // Remember window position when floating (ignoring minimized/off-screen coordinates)
+        if self.config.taskbar_mode == TaskbarDockMode::Off && !self.platform.is_minimized() {
             if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
                 let (x, y) = (rect.min.x, rect.min.y);
-                if (x - self.last_saved_pos.0).abs() > 1.0
-                    || (y - self.last_saved_pos.1).abs() > 1.0
+                if platform::is_on_virtual_screen(x, y)
+                    && ((x - self.last_saved_pos.0).abs() > 1.0
+                        || (y - self.last_saved_pos.1).abs() > 1.0)
                 {
                     self.config.pos_x = x;
                     self.config.pos_y = y;
@@ -2415,129 +2748,132 @@ impl eframe::App for Api2UiApp {
             }
         }
 
-        // Render main borderless widget tightly inside an Area so fit-content grows & shrinks accurately
-        let bg = egui::Color32::from_rgba_unmultiplied(
-            self.config.bg_color[0],
-            self.config.bg_color[1],
-            self.config.bg_color[2],
-            self.config.bg_color[3],
-        );
-        let border = egui::Color32::from_rgba_unmultiplied(
-            self.config.border_color[0],
-            self.config.border_color[1],
-            self.config.border_color[2],
-            self.config.border_color[3],
-        );
-
-        let frame = egui::Frame::none()
-            .fill(bg)
-            .stroke(egui::Stroke::new(1.0_f32, border))
-            .rounding(egui::Rounding::same(self.config.rounding))
-            .inner_margin(egui::Margin::symmetric(self.config.pad_x, self.config.pad_y));
-
         let mut measured_size = self.last_window_size;
         let mut right_clicked = false;
         let mut drag_started = false;
         let mut drag_delta_x = 0.0_f32;
 
-        egui::Area::new(egui::Id::new("api2ui_widget_root"))
-            .fixed_pos(egui::pos2(0.0, 0.0))
-            .constrain(false)
-            .show(ctx, |ui| {
-                let frame_resp = frame.show(ui, |ui| {
-                    ui.spacing_mut().item_spacing =
-                        egui::vec2(self.config.item_spacing, self.config.item_spacing * 0.5);
+        // When suppressed for fullscreen, skip drawing so the surface stays 100% transparent & click-through
+        if !self.suppressed_for_fullscreen {
+            let bg = egui::Color32::from_rgba_unmultiplied(
+                self.config.bg_color[0],
+                self.config.bg_color[1],
+                self.config.bg_color[2],
+                self.config.bg_color[3],
+            );
+            let border = egui::Color32::from_rgba_unmultiplied(
+                self.config.border_color[0],
+                self.config.border_color[1],
+                self.config.border_color[2],
+                self.config.border_color[3],
+            );
 
-                    if self.config.fields.is_empty() {
-                        let text_col = egui::Color32::from_rgba_unmultiplied(
-                            self.config.text_color[0],
-                            self.config.text_color[1],
-                            self.config.text_color[2],
-                            self.config.text_color[3],
-                        );
-                        ui.label(
-                            egui::RichText::new("API2UI  •  Right-click for Settings")
-                                .font(egui::FontId::proportional(self.config.font_size))
-                                .color(text_col),
-                        );
-                    } else {
-                        match self.config.layout_mode {
-                            LayoutMode::Row => {
-                                ui.horizontal(|ui| {
-                                    for field in &self.config.fields {
-                                        self.render_field_cell(ui, field);
-                                    }
-                                });
-                            }
-                            LayoutMode::Column => {
-                                ui.vertical(|ui| {
-                                    for field in &self.config.fields {
-                                        self.render_field_cell(ui, field);
-                                    }
-                                });
-                            }
-                            LayoutMode::Grid => {
-                                let cols = self.config.grid_columns.max(1);
-                                egui::Grid::new("api2ui_field_grid")
-                                    .spacing([
-                                        self.config.item_spacing,
-                                        self.config.item_spacing * 0.5,
-                                    ])
-                                    .show(ui, |ui| {
-                                        for (idx, field) in self.config.fields.iter().enumerate() {
+            let frame = egui::Frame::none()
+                .fill(bg)
+                .stroke(egui::Stroke::new(1.0_f32, border))
+                .rounding(egui::Rounding::same(self.config.rounding))
+                .inner_margin(egui::Margin::symmetric(self.config.pad_x, self.config.pad_y));
+
+            egui::Area::new(egui::Id::new("api2ui_widget_root"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .constrain(false)
+                .show(ctx, |ui| {
+                    let frame_resp = frame.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing =
+                            egui::vec2(self.config.item_spacing, self.config.item_spacing * 0.5);
+
+                        if self.config.fields.is_empty() {
+                            let text_col = egui::Color32::from_rgba_unmultiplied(
+                                self.config.text_color[0],
+                                self.config.text_color[1],
+                                self.config.text_color[2],
+                                self.config.text_color[3],
+                            );
+                            ui.label(
+                                egui::RichText::new("API2UI  •  Right-click for Settings")
+                                    .font(egui::FontId::proportional(self.config.font_size))
+                                    .color(text_col),
+                            );
+                        } else {
+                            match self.config.layout_mode {
+                                LayoutMode::Row => {
+                                    ui.horizontal(|ui| {
+                                        for field in &self.config.fields {
                                             self.render_field_cell(ui, field);
-                                            if (idx + 1) % cols == 0 {
-                                                ui.end_row();
-                                            }
                                         }
                                     });
+                                }
+                                LayoutMode::Column => {
+                                    ui.vertical(|ui| {
+                                        for field in &self.config.fields {
+                                            self.render_field_cell(ui, field);
+                                        }
+                                    });
+                                }
+                                LayoutMode::Grid => {
+                                    let cols = self.config.grid_columns.max(1);
+                                    egui::Grid::new("api2ui_field_grid")
+                                        .spacing([
+                                            self.config.item_spacing,
+                                            self.config.item_spacing * 0.5,
+                                        ])
+                                        .show(ui, |ui| {
+                                            for (idx, field) in self.config.fields.iter().enumerate()
+                                            {
+                                                self.render_field_cell(ui, field);
+                                                if (idx + 1) % cols == 0 {
+                                                    ui.end_row();
+                                                }
+                                            }
+                                        });
+                                }
                             }
                         }
+                    });
+
+                    let rect = frame_resp.response.rect;
+                    measured_size = rect.size();
+
+                    let interact = ui.interact(
+                        rect,
+                        egui::Id::new("api2ui_drag_and_context"),
+                        egui::Sense::click_and_drag(),
+                    );
+
+                    if interact.drag_started_by(egui::PointerButton::Primary) {
+                        drag_started = true;
+                    }
+                    if interact.dragged_by(egui::PointerButton::Primary) {
+                        drag_delta_x = interact.drag_delta().x;
+                    }
+                    if interact.secondary_clicked() {
+                        right_clicked = true;
+                    }
+
+                    #[cfg(not(target_os = "windows"))]
+                    if self.show_fallback_menu {
+                        egui::Window::new("menu")
+                            .title_bar(false)
+                            .fixed_pos(egui::pos2(4.0, 4.0))
+                            .show(ctx, |ui| {
+                                if ui.button("Settings...").clicked() {
+                                    self.show_fallback_menu = false;
+                                    self.apply_context_action(ContextAction::OpenSettings);
+                                }
+                                if ui.button("Refresh Now").clicked() {
+                                    self.show_fallback_menu = false;
+                                    self.apply_context_action(ContextAction::RefreshNow);
+                                }
+                                if ui.button("Exit").clicked() {
+                                    self.show_fallback_menu = false;
+                                    self.apply_context_action(ContextAction::Exit);
+                                }
+                            });
                     }
                 });
+        }
 
-                let rect = frame_resp.response.rect;
-                measured_size = rect.size();
-
-                let interact = ui.interact(
-                    rect,
-                    egui::Id::new("api2ui_drag_and_context"),
-                    egui::Sense::click_and_drag(),
-                );
-
-                if interact.drag_started_by(egui::PointerButton::Primary) {
-                    drag_started = true;
-                }
-                if interact.dragged_by(egui::PointerButton::Primary) {
-                    drag_delta_x = interact.drag_delta().x;
-                }
-                if interact.secondary_clicked() {
-                    right_clicked = true;
-                }
-
-                #[cfg(not(target_os = "windows"))]
-                if self.show_fallback_menu {
-                    egui::Window::new("menu")
-                        .title_bar(false)
-                        .fixed_pos(egui::pos2(4.0, 4.0))
-                        .show(ctx, |ui| {
-                            if ui.button("Settings...").clicked() {
-                                self.show_fallback_menu = false;
-                                self.apply_context_action(ContextAction::OpenSettings);
-                            }
-                            if ui.button("Refresh Now").clicked() {
-                                self.show_fallback_menu = false;
-                                self.apply_context_action(ContextAction::RefreshNow);
-                            }
-                            if ui.button("Exit").clicked() {
-                                self.show_fallback_menu = false;
-                                self.apply_context_action(ContextAction::Exit);
-                            }
-                        });
-                }
-            });
-
-        // Handle dragging: OS native drag when floating, horizontal slide when pinned to taskbar
+        // Handle dragging
         if self.config.taskbar_mode == TaskbarDockMode::Off {
             if drag_started {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -2570,13 +2906,14 @@ impl eframe::App for Api2UiApp {
             measured_size.x.ceil().max(64.0),
             measured_size.y.ceil().max(24.0),
         );
-        let size_changed = (target_size - self.last_window_size).length() > 1.5;
+        let size_changed =
+            !self.suppressed_for_fullscreen && (target_size - self.last_window_size).length() > 1.5;
         if size_changed {
             self.last_window_size = target_size;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
         }
 
-        // Sync Windows 10/11 taskbar docking (fast Z-order/fullscreen check when pinned)
+        // Sync Windows 10/11 taskbar docking
         let sync_interval = if self.config.taskbar_mode != TaskbarDockMode::Off {
             Duration::from_millis(200)
         } else {
@@ -2585,9 +2922,9 @@ impl eframe::App for Api2UiApp {
         if size_changed || self.last_taskbar_sync.elapsed() >= sync_interval {
             self.last_taskbar_sync = Instant::now();
             let ppp = ctx.pixels_per_point();
-            let phys_w = (target_size.x * ppp).ceil() as i32;
-            let phys_h = (target_size.y * ppp).ceil() as i32;
-            self.platform.sync_taskbar(
+            let phys_w = (self.last_window_size.x * ppp).ceil() as i32;
+            let phys_h = (self.last_window_size.y * ppp).ceil() as i32;
+            self.suppressed_for_fullscreen = self.platform.sync_taskbar(
                 self.config.taskbar_mode,
                 self.config.taskbar_anchor,
                 self.config.taskbar_offset_x,
@@ -2620,17 +2957,21 @@ impl eframe::App for Api2UiApp {
             );
         }
 
-        // Clean shutdown
         if self.pending_exit {
+            self.exiting.store(true, Ordering::SeqCst);
+            self.show_settings = false;
             self.config.save();
             self.platform.detach_if_needed();
+            self.tray = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.exiting.store(true, Ordering::SeqCst);
         self.config.save();
         self.platform.detach_if_needed();
+        self.tray = None;
     }
 }
 
